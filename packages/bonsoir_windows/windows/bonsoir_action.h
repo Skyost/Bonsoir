@@ -54,6 +54,16 @@ namespace bonsoir_windows {
     void process(BonsoirAction *action) override;
   };
 
+  // DNS callbacks are given an id from here rather than the action: cancelling a query does not stop
+  // its callbacks from coming, and one that comes after unlistForCallbacks() finds nothing.
+  uintptr_t listForCallbacks(BonsoirAction *action);
+
+  // Platform thread only. Returns once no callback of this id is running any more.
+  void unlistForCallbacks(uintptr_t callbackId);
+
+  // Runs body with the action if it is still listed, holding it listed meanwhile; false if it was not.
+  bool withListedAction(uintptr_t callbackId, const std::function<void(BonsoirAction *)> &body);
+
   class BonsoirAction {
    public:
     std::string action;
@@ -80,6 +90,15 @@ namespace bonsoir_windows {
     void detachFromEngine();
 
     void disposeAfterStreamCancel(std::function<void(int)> callback);
+
+    // For DNS threads: stop() runs on the platform thread, after the events already queued, if the query
+    // whose callback asks is still the current one (not one stopped since, the action started again).
+    void stopOnPlatformThread(uintptr_t forCallbackId);
+
+    // For DNS threads: runPlatformTasks() runs on the platform thread. Neither runs once the action is disposed.
+    void postPlatformTasks();
+
+    virtual void runPlatformTasks() {}
 
     void onSuccess(std::string eventId, std::list<std::string> parameters = std::list<std::string>(), std::optional<std::string> message = std::nullopt) {
       onSuccess(eventId, nullptr, parameters, message);
@@ -114,10 +133,14 @@ namespace bonsoir_windows {
     int id;
     std::shared_ptr<EventChannel<EncodableValue>> eventChannel;
     DNS_SERVICE_CANCEL cancelHandle{};
+    // The running query's id from listForCallbacks(). Platform thread only.
+    uintptr_t callbackId = 0;
 
    private:
     static constexpr UINT processEventQueueMessage = WM_APP + 301;
     static constexpr UINT disposeAfterStreamCancelMessage = WM_APP + 302;
+    static constexpr UINT stopMessage = WM_APP + 303;
+    static constexpr UINT platformTasksMessage = WM_APP + 304;
 
     static LRESULT CALLBACK MessageWindowProc(HWND hwnd, UINT message, WPARAM wparam, LPARAM lparam);
     static void RegisterMessageWindowClass();
