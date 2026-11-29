@@ -6,12 +6,69 @@
 #include <flutter/event_stream_handler_functions.h>
 #include <flutter/standard_method_codec.h>
 
+#include <condition_variable>
+
 using namespace flutter;
 
 namespace bonsoir_windows {
   namespace {
     constexpr wchar_t kMessageWindowClassName[] = L"BonsoirWindowsEventMessageWindow";
     std::once_flag gRegisterMessageWindowClassFlag;
+
+    struct ListedAction {
+      BonsoirAction *action;
+      int callbacksRunning = 0;
+    };
+
+    std::map<uintptr_t, std::shared_ptr<ListedAction>> gListedActions;
+    std::mutex gListedActionsMutex;
+    // Notified when a callback leaves, for unlistForCallbacks() waiting on the ones already inside.
+    std::condition_variable gCallbackLeft;
+    uintptr_t gLastCallbackId = 0;
+  }
+
+  uintptr_t listForCallbacks(BonsoirAction *action) {
+    const std::lock_guard<std::mutex> lock(gListedActionsMutex);
+    uintptr_t callbackId = ++gLastCallbackId;
+    gListedActions[callbackId] = std::make_shared<ListedAction>(ListedAction{action});
+    return callbackId;
+  }
+
+  void unlistForCallbacks(uintptr_t callbackId) {
+    std::unique_lock<std::mutex> lock(gListedActionsMutex);
+    auto iterator = gListedActions.find(callbackId);
+    if (iterator == gListedActions.end()) {
+      return;
+    }
+    std::shared_ptr<ListedAction> listed = iterator->second;
+    gListedActions.erase(iterator);
+    gCallbackLeft.wait(lock, [&listed] { return listed->callbacksRunning == 0; });
+  }
+
+  bool withListedAction(uintptr_t callbackId, const std::function<void(BonsoirAction *)> &body) {
+    std::shared_ptr<ListedAction> listed;
+    {
+      const std::lock_guard<std::mutex> lock(gListedActionsMutex);
+      auto iterator = gListedActions.find(callbackId);
+      if (iterator == gListedActions.end()) {
+        return false;
+      }
+      listed = iterator->second;
+      listed->callbacksRunning++;
+    }
+    // Left even if body throws: unlistForCallbacks() would otherwise wait forever.
+    struct Leave {
+      ListedAction *listed;
+      ~Leave() {
+        {
+          const std::lock_guard<std::mutex> lock(gListedActionsMutex);
+          listed->callbacksRunning--;
+        }
+        gCallbackLeft.notify_all();
+      }
+    } leave{listed.get()};
+    body(listed->action);
+    return true;
   }
 
   BonsoirAction::BonsoirAction(
@@ -83,9 +140,17 @@ namespace bonsoir_windows {
       messageWindow = nullptr;
     }
     if (eventChannel) {
-      eventChannel->SetStreamHandler(nullptr);
+      // Unregistering reaches FlutterDesktopMessengerSetCallback, which dereferences the engine.
+      if (!engineGone) {
+        eventChannel->SetStreamHandler(nullptr);
+      }
       eventChannel = nullptr;
     }
+  }
+
+  void BonsoirAction::detachFromEngine() {
+    engineGone = true;
+    eventSink = nullptr;
   }
 
   void BonsoirAction::disposeAfterStreamCancel(std::function<void(int)> callback) {
@@ -93,6 +158,19 @@ namespace bonsoir_windows {
     disposeAfterStreamCancelCallback = callback;
     if (!eventSink && messageWindow) {
       PostMessage(messageWindow, disposeAfterStreamCancelMessage, 0, 0);
+    }
+  }
+
+  void BonsoirAction::stopOnPlatformThread(uintptr_t forCallbackId) {
+    // Dropped with the window when the action is disposed first.
+    if (messageWindow) {
+      PostMessage(messageWindow, stopMessage, static_cast<WPARAM>(forCallbackId), 0);
+    }
+  }
+
+  void BonsoirAction::postPlatformTasks() {
+    if (messageWindow) {
+      PostMessage(messageWindow, platformTasksMessage, 0, 0);
     }
   }
 
@@ -155,6 +233,16 @@ namespace bonsoir_windows {
     auto action = reinterpret_cast<BonsoirAction*>(GetWindowLongPtr(hwnd, GWLP_USERDATA));
     if (message == processEventQueueMessage && action) {
       action->processEventQueue();
+      return 0;
+    }
+    if (message == platformTasksMessage && action) {
+      action->runPlatformTasks();
+      return 0;
+    }
+    if (message == stopMessage && action) {
+      if (static_cast<uintptr_t>(wparam) == action->callbackId) {
+        action->stop();
+      }
       return 0;
     }
     if (message == disposeAfterStreamCancelMessage && action) {

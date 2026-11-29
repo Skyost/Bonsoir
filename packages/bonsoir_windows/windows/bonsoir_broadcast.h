@@ -7,7 +7,12 @@ using namespace flutter;
 namespace bonsoir_windows {
   class BonsoirBroadcast : public BonsoirAction {
    public:
+    // Replaced, never modified, by a register callback renaming it: read and replaced under serviceMutex.
     std::shared_ptr<BonsoirService> servicePtr;
+    std::mutex serviceMutex;
+
+    // The registration failed: stop() has nothing to deregister or cancel.
+    std::atomic<bool> registerEnded = false;
 
     BonsoirBroadcast(
       int _id,
